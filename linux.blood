@@ -1,0 +1,150 @@
+namespace pulse
+
+@derive(Copy)
+struct Cpu { total: u64, idle: u64, cores: u64 }
+
+@derive(Copy)
+struct Memory { total: u64 = 0, available: u64 = 0, swap: u64 = 0, swap_free: u64 = 0 }
+
+@derive(Copy)
+struct Traffic { rx: u64 = 0, tx: u64 = 0 }
+
+@derive(Copy)
+struct ProcessTime { start: u64, ticks: u64 }
+
+struct Process {
+    pid: u64,
+    name: str,
+    time: ProcessTime,
+    rss: u64,
+    cpu: f64 = 0.0,
+}
+
+fn fields(line: str) -> Vec<str> {
+    line.replace("\t", " ").split(" ").filter { value => !value.is_empty() }
+}
+
+fn field_num(parts: Vec<str>, index: u64) -> u64 {
+    if index >= parts.len() { return 0 }
+    std.num.parse_u64(parts[index]) ?? 0
+}
+
+fn delta(now: u64, before: u64) -> u64 {
+    if now >= before { now - before } else { 0 }
+}
+
+fn fraction(n: u64, total: u64) -> f64 {
+    if total == 0 { return 0.0 }
+    std.num.min(1.0, n.to_f64() / total.to_f64())
+}
+
+fn parse_cpu(text: str) -> Option<Cpu> {
+    let lines = text.lines()
+    if lines.is_empty() { return .None }
+    let cols = fields(lines[0])
+    if cols.len() < 5 || cols[0] != "cpu" { return .None }
+    let total: u64 = 0
+    for i in 1..std.num.min(cols.len(), 9) {
+        // Guest counters (fields 9 and 10) are already part of user/nice time.
+        total += field_num(cols, i)
+    }
+    let cores: u64 = 0
+    for line in lines {
+        if line.starts_with("cpu") && line.len() > 3 && line.byte(3) >= 48 && line.byte(3) <= 57 {
+            cores += 1
+        }
+    }
+    if total == 0 { return .None }
+    .Some(Cpu { total, idle: field_num(cols, 4) + field_num(cols, 5), cores: std.num.max(1, cores) })
+}
+
+fn cpu_load(now: Cpu, before: Cpu) -> f64 {
+    let elapsed = delta(now.total, before.total)
+    fraction(delta(elapsed, delta(now.idle, before.idle)), elapsed)
+}
+
+fn parse_memory(text: str) -> Memory {
+    let mem = Memory {}
+    for line in text.lines() {
+        let cols = fields(line)
+        if cols.len() < 2 { continue }
+        let size = field_num(cols, 1)
+        match cols[0] {
+            "MemTotal:" => { mem.total = size },
+            "MemAvailable:" => { mem.available = size },
+            "SwapTotal:" => { mem.swap = size },
+            "SwapFree:" => { mem.swap_free = size },
+            _ => {},
+        }
+    }
+    mem
+}
+
+fn parse_traffic(text: str) -> Map<str, Traffic> {
+    let result = Map.new<str, Traffic>()
+    for line in text.lines() {
+        let colon = line.find(":") ?? line.len()
+        if colon == line.len() { continue }
+        let iface = line[0..colon].trim()
+        if iface == "lo" { continue }
+        let cols = fields(line[colon + 1..line.len()].clone())
+        if cols.len() < 16 { continue }
+        result.insert(iface.clone(), Traffic { rx: field_num(cols, 0), tx: field_num(cols, 8) })
+    }
+    result
+}
+
+fn traffic_rate(current: Map<str, Traffic>, previous: Map<str, Traffic>, elapsed_ms: u64) -> Traffic {
+    let result = Traffic {}
+    if elapsed_ms == 0 { return result }
+    current.for_each { iface, now =>
+        if previous.lookup(iface) is .Some(before) {
+            result.rx += delta(now.rx, before.rx) * 1000 / elapsed_ms
+            result.tx += delta(now.tx, before.tx) * 1000 / elapsed_ms
+        }
+    }
+    result
+}
+
+// The name is parenthesized and may itself contain spaces, newlines, or parentheses.
+fn parse_process(pid: u64, line: str, page_kib: u64) -> Option<Process> {
+    let open = line.find("(") ?? line.len()
+    let end = line.len()
+    while end > open && line.byte(end - 1) != 41 { end -= 1 }
+    if end <= open + 1 || end >= line.len() { return .None }
+    let cols = fields(line[end..line.len()].trim())
+    if cols.len() < 22 { return .None }
+    let ticks = field_num(cols, 11) + field_num(cols, 12)
+    let time = ProcessTime { start: field_num(cols, 19), ticks }
+    let name = line[open + 1..end - 1].clone()
+    .Some(Process { pid, name: move name, time, rss: field_num(cols, 21) * page_kib })
+}
+
+fn read_processes() -> Map<u64, Process> needs { std.sys.Fs, Terminal } {
+    let result = Map.new<u64, Process>()
+    let entries = std.sys.Fs.list("/proc") ?? []
+    let page_kib = Terminal.page_kib()
+    for entry in entries {
+        let pid = std.num.parse_u64(entry.name) ?? 0
+        if pid == 0 { continue }
+        let text = std.sys.Fs.read("/proc/$pid/stat") ?? []
+        if parse_process(pid, std.text.from_utf8_lossy(text), page_kib) is .Some(process) {
+            result.insert(pid, move process)
+        }
+    }
+    result
+}
+
+fn read_gpu() -> Option<f64> needs { std.sys.Fs } {
+    let best: Option<f64> = .None
+    let entries = std.sys.Fs.list("/sys/class/drm") ?? []
+    for entry in entries {
+        if !entry.name.starts_with("card") || entry.name.contains("-") { continue }
+        let text = std.sys.Fs.read_text("/sys/class/drm/${entry.name}/device/gpu_busy_percent") ?? ""
+        let load = std.num.parse_u64(text.trim()) ?? 101
+        if load <= 100 {
+            best = .Some(std.num.max(best ?? 0.0, load.to_f64() / 100.0))
+        }
+    }
+    best
+}

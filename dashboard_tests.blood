@@ -1,0 +1,47 @@
+namespace pulse
+
+test "CPU totals exclude guest time and count idle plus iowait" {
+    let .Some(before) = parse_cpu("cpu  10 20 30 40 50 60 70 80 100 200\ncpu0 1\ncpu1 1\nintr 0") else { assert false; return }
+    let .Some(now) = parse_cpu("cpu  20 20 30 45 55 60 70 80 120 240\ncpu0 1\ncpu1 1") else { assert false; return }
+    assert before.total == 360
+    assert before.idle == 90
+    assert before.cores == 2
+    assert cpu_load(now, before) == 0.5
+    assert cpu_load(before, now) == 0.0
+}
+
+test "a process name can contain closing parentheses and terminal control characters" {
+    let .Some(p) = parse_process(42, "42 (a) \x1b[2J) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21", 4) else { assert false; return }
+    assert p.time.start == 19
+    assert p.time.ticks == 23
+    assert p.rss == 84
+    assert command_name(p.name, 20) == "a) ?[2J"
+}
+
+test "network ignores loopback and new interfaces without producing rate spikes" {
+    let before = parse_traffic("eth0: 20 0 0 0 0 0 0 0 30 0 0 0 0 0 0 0")
+    let now = parse_traffic("eth0: 10 0 0 0 0 0 0 0 230 0 0 0 0 0 0 0\neth1: 10000 0 0 0 0 0 0 0 900 0 0 0 0 0 0 0\nlo: 20 0 0 0 0 0 0 0 300 0 0 0 0 0 0 0")
+    let rate = traffic_rate(now, before, 250)
+    assert now.len() == 2
+    assert rate.rx == 0
+    assert rate.tx == 800
+}
+
+test "meter easing follows elapsed time and history scrolls across samples" {
+    let exponent: f64 = -0.5
+    let half = approach(0.0, 1.0, exponent.exp())
+    let a = approach(half, 1.0, exponent.exp())
+    let b = approach(0.0, 1.0, (exponent * 2.0).exp())
+    assert a > 0.6 && a < 0.7
+    assert a - b < 0.000001 && b - a < 0.000001
+
+    let history = History.new()
+    for _ in 0..HISTORY_SIZE + 2 { history.append(0.0) }
+    history.append(1.0)
+    assert history.samples.len() == HISTORY_SIZE
+    assert history.height(1, 0.0) == 0
+    assert history.height(1, 0.5) == 8
+    assert history.height(1, 1.0) == 16
+    history.append(0.5)
+    assert history.height(1, 0.0) == 16
+}

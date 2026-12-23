@@ -1,0 +1,221 @@
+namespace pulse
+
+const RESET: str = "\x1b[0m"
+const TITLE: str = "\x1b[1;38;5;255m"
+const LABEL: str = "\x1b[38;5;250m"
+const MUTED: str = "\x1b[38;5;245m"
+const TRACK: str = "\x1b[38;5;238m"
+const CYAN: str = "\x1b[38;5;80m"
+const VIOLET: str = "\x1b[38;5;147m"
+const GOLD: str = "\x1b[38;5;221m"
+const GREEN: str = "\x1b[38;5;114m"
+
+const HISTORY_SIZE: u64 = 256
+const CHART_ROWS: u64 = 4
+
+struct History {
+    samples: Vec<f64>,
+    next: u64 = 0,
+}
+
+fn History.new() -> History { History { samples: Vec.with_capacity(HISTORY_SIZE) } }
+
+fn History.append(mut h: History, load: f64) {
+    if h.samples.len() < HISTORY_SIZE { h.samples.push(load) }
+    else { h.samples[h.next] = load }
+    h.next = (h.next + 1) % HISTORY_SIZE
+}
+
+fn History.at(h: History, age: u64) -> f64 {
+    if age >= h.samples.len() { return 0.0 }
+    h.samples[(h.next + HISTORY_SIZE - 1 - age) % HISTORY_SIZE]
+}
+
+// Between samples, the newest measured interval moves left by one dot.
+fn History.height(h: History, age: u64, phase: f64) -> u64 {
+    let newer = h.at(delta(age, 1))
+    let older = h.at(age)
+    ((older + (newer - older) * phase) * (CHART_ROWS * 4).to_f64() + 0.5).to_u64()
+}
+
+@derive(Copy)
+struct Meters {
+    cpu: f64 = 0.0,
+    ram: f64 = 0.0,
+    swap: f64 = 0.0,
+    gpu: f64 = 0.0,
+}
+
+fn approach(shown: f64, target: f64, weight: f64) -> f64 {
+    target + (shown - target) * weight
+}
+
+fn Monitor.animate(mut m: Monitor, elapsed_ms: u64) {
+    // Time-based easing gives the same response even if the terminal skips frames.
+    let weight = if m.motion { (-elapsed_ms.to_f64() / 80.0).exp() } else { 0.0 }
+    m.displayed.cpu = approach(m.displayed.cpu, m.cpu_load, weight)
+    m.displayed.ram = approach(m.displayed.ram, fraction(delta(m.memory.total, m.memory.available), m.memory.total), weight)
+    m.displayed.swap = approach(m.displayed.swap, fraction(delta(m.memory.swap, m.memory.swap_free), m.memory.swap), weight)
+    m.displayed.gpu = approach(m.displayed.gpu, m.gpu ?? 0.0, weight)
+}
+
+fn pct(value: f64) -> str { "${(value * 100.0 + 0.5).to_u64()}%" }
+
+fn size_text(kib: u64) -> str {
+    if kib < 1024 { return "${kib} KiB" }
+    let divisor: u64 = if kib >= 1048576 { 1048576 } else { 1024 }
+    let unit = if divisor == 1048576 { "GiB" } else { "MiB" }
+    "${kib / divisor}.${(kib % divisor) * 10 / divisor} $unit"
+}
+
+fn column(value: str, width: u64) -> str {
+    let cut = std.num.min(value.len(), width)
+    let result = value[0..cut].clone()
+    for _ in cut..width { result.push(" ") }
+    result
+}
+
+// /proc names are untrusted terminal input. Keep one printable cell per character.
+fn command_name(name: str, max_cells: u64) -> str {
+    let result = std.bytes.Bytes.with_capacity(max_cells)
+    for b in std.bytes.of_str(name) {
+        if result.len() == max_cells { break }
+        if b >= 32 && b <= 126 { result.push_byte(b) }
+        else if b < 128 || b >= 192 { result.push_byte(63) }
+    }
+    result.to_str() ?? ""
+}
+
+fn meter(label: str, value: f64, shown: f64, color: str, cells: u64, detail: str) -> str {
+    let bar = ""
+    let eighths = (shown * cells.to_f64() * 8.0 + 0.5).to_u64()
+    bar.push(color)
+    for _ in 0..eighths / 8 { bar.push("█") }
+    let partial = eighths % 8
+    if partial > 0 { bar.push(std.text.from_scalar((0x2590 - partial).to_u32())) }
+    bar.push(TRACK)
+    let occupied = (eighths + 7) / 8
+    for _ in occupied..cells { bar.push("━") }
+    "${LABEL}${column(label, 5)}${bar}  ${color}${column(pct(value), 5)} ${MUTED}$detail"
+}
+
+fn history_row(h: History, row: u64, width: u64, phase: f64) -> str {
+    let dots = ""
+    let offset = (CHART_ROWS - row - 1) * 4
+    let left: [u32; 4] = [64, 4, 2, 1]
+    let right: [u32; 4] = [128, 32, 16, 8]
+    for x in 0..width {
+        let age = (width - x) * 2 - 1
+        let a = h.height(age, phase)
+        let b = h.height(age - 1, phase)
+        let mask: u32 = 0
+        for y in 0..4 {
+            if a > offset + y { mask += left[y] }
+            if b > offset + y { mask += right[y] }
+        }
+        dots.push(std.text.from_scalar(0x2800 + mask))
+    }
+    dots
+}
+
+fn heading(label: str, width: u64) -> str {
+    let rule = ""
+    for _ in label.len() + 3..width { rule.push("─") }
+    "${CYAN}── ${TITLE}$label ${TRACK}$rule"
+}
+
+fn Monitor.limit_offset(mut m: Monitor, height: u64) {
+    let visible = delta(height, 15)
+    m.offset = std.num.min(m.offset, delta(m.processes.len(), visible))
+}
+
+fn dashboard(m: Monitor, width: u64, height: u64, now: u64) -> Vec<str> {
+    if width < 46 || height < 17 {
+        let title = "${CYAN}${column("PULSE", width)}"
+        if height == 1 { return [title] }
+        return [title, "${MUTED}${column("Resize to at least 47 x 17", width)}"]
+    }
+    let rows: Vec<str> = []
+    let status = if m.motion { "live    a motion on" } else { "live    a motion off" }
+    rows.push("${CYAN}◆ ${TITLE}PULSE${MUTED}${column("", width - 7 - status.len())}$status")
+    rows.push(heading("CPU HISTORY", width - 1))
+    let chart_width = std.num.min(width - 5, (HISTORY_SIZE - 1) / 2)
+    let phase = if m.motion { fraction(delta(now, m.sampled_at), SAMPLE_MS) } else { 0.0 }
+    let axis: [str; 4] = ["100 ", " 75 ", " 50 ", " 25 "]
+    for row in 0..CHART_ROWS {
+        rows.push("${MUTED}${axis[row]}${CYAN}${history_row(m.cpu_history, row, chart_width, phase)}")
+    }
+    rows.push("${MUTED}  0  ${chart_width / 2}s ago${column("", chart_width - 12)}now")
+    let cells = std.num.clamp(width - 34, 10, 54)
+    let cores = if m.cpu is .Some(cpu) { "${cpu.cores} logical CPUs" } else { "unavailable" }
+    rows.push(meter("CPU", m.cpu_load, m.displayed.cpu, CYAN, cells, cores))
+    let ram = delta(m.memory.total, m.memory.available)
+    let mem_detail = if m.memory.total == 0 {
+        "unavailable"
+    } else if width >= 65 {
+        "${size_text(ram)} / ${size_text(m.memory.total)}"
+    } else {
+        size_text(ram)
+    }
+    rows.push(meter("RAM", fraction(ram, m.memory.total), m.displayed.ram, VIOLET, cells, mem_detail))
+    if m.memory.swap > 0 {
+        let used = delta(m.memory.swap, m.memory.swap_free)
+        rows.push(meter("SWAP", fraction(used, m.memory.swap), m.displayed.swap, GOLD, cells, size_text(used)))
+    } else {
+        rows.push("${LABEL}SWAP ${MUTED}disabled")
+    }
+    if m.gpu is .Some(load) { rows.push(meter("GPU", load, m.displayed.gpu, GREEN, cells, "DRM")) }
+    else { rows.push("${LABEL}GPU  ${MUTED}utilization unavailable") }
+    rows.push("${LABEL}NET  ${GREEN}↓ ${size_text(m.rate.rx / 1024)}/s  ${CYAN}↑ ${size_text(m.rate.tx / 1024)}/s")
+    let order = match m.order { .Cpu => "CPU", .Memory => "memory", .Pid => "PID" }
+    rows.push(heading("PROCESSES  ·  $order", width - 2))
+    rows.push("${MUTED} ${column("PID", 9)}${column("CPU", 9)}${column("RSS", 13)}COMMAND")
+    let available = delta(height, rows.len() + 1)
+    for i in 0..available {
+        let idx = m.offset + i
+        if idx < m.processes.len() {
+            let p = m.processes[idx]
+            let ink = if i % 2 == 0 { LABEL } else { MUTED }
+            rows.push("${ink} ${column("${p.pid}", 9)}${column("${pct(p.cpu / 100.0)}", 9)}${column(size_text(p.rss), 13)}${TITLE}${command_name(p.name, width - 32)}")
+        } else if i == 0 {
+            rows.push("${MUTED} No readable processes")
+        } else {
+            rows.push("")
+        }
+    }
+    let footer = if width >= 70 {
+        "q quit   ↑↓ scroll   c CPU   m memory   p PID   a motion"
+    } else {
+        "q quit  j/k scroll  c CPU  m RAM  p PID"
+    }
+    rows.push("${MUTED}$footer")
+    rows
+}
+
+struct Screen {
+    size: u32,
+    rows: Vec<str>,
+    output: std.bytes.Bytes,
+}
+
+fn Screen.paint(mut s: Screen, mut m: Monitor, size: u32, now: u64) -> bool needs { Terminal } {
+    let width = delta((size >> 16).to_u64(), 1)
+    let height = (size & 65535).to_u64()
+    if width == 0 || height == 0 { return true }
+    let resized = s.size != size
+    m.limit_offset(height)
+    let rows = dashboard(m, width, height, now)
+    s.output.clear()
+    if resized { s.output.push_str("\x1b[?2026h\x1b[2J") }
+    for i in 0..rows.len() {
+        if resized || i >= s.rows.len() || rows[i] != s.rows[i] {
+            if s.output.is_empty() { s.output.push_str("\x1b[?2026h") }
+            s.output.push_str("\x1b[${i + 1};1H${rows[i]}${RESET}\x1b[K")
+        }
+    }
+    s.rows = move rows
+    s.size = size
+    if s.output.is_empty() { return true }
+    s.output.push_str("\x1b[?2026l")
+    Terminal.write(s.output.view_of()) == 0
+}

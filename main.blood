@@ -1,0 +1,160 @@
+namespace pulse
+
+extern service Terminal {
+    fn open() -> i32 = "pulse_tty_open"
+    fn close() = "pulse_tty_close"
+    fn size() -> u32 = "pulse_tty_size"
+    fn key(timeout_ms: i32) -> i32 = "pulse_tty_key"
+    fn write(bytes: [u8]) -> i32 = "pulse_tty_write"
+    fn now_ms() -> u64 = "pulse_now_ms"
+    fn page_kib() -> u64 = "pulse_page_kib"
+}
+
+const SAMPLE_MS: u64 = 250
+const PROCESS_MS: u64 = 1000
+
+@derive(Copy, Eq)
+enum Sort { Cpu, Memory, Pid }
+
+struct Monitor {
+    motion: bool,
+    order: Sort = .Cpu,
+    offset: u64 = 0,
+    cpu: Option<Cpu> = .None,
+    cpu_load: f64 = 0.0,
+    memory: Memory = Memory {},
+    gpu: Option<f64> = .None,
+    net: Map<str, Traffic>,
+    rate: Traffic = Traffic {},
+    sampled_at: u64 = 0,
+    processes: Vec<Process>,
+    process_at: u64 = 0,
+    process_cpu: Option<Cpu> = .None,
+    cpu_history: History,
+    displayed: Meters = Meters {},
+}
+
+fn Monitor.sample(mut m: Monitor, now: u64) needs { std.sys.Fs } {
+    let cpu = parse_cpu(std.sys.Fs.read_text("/proc/stat") ?? "")
+    if cpu is .Some(current) {
+        if m.cpu is .Some(previous) {
+            m.cpu_load = cpu_load(current, previous)
+            m.cpu_history.append(m.cpu_load)
+        }
+    }
+    m.cpu = cpu
+    m.memory = parse_memory(std.sys.Fs.read_text("/proc/meminfo") ?? "")
+    let net = parse_traffic(std.sys.Fs.read_text("/proc/net/dev") ?? "")
+    m.rate = traffic_rate(net, m.net, delta(now, m.sampled_at))
+    m.net = move net
+    m.gpu = read_gpu()
+    m.sampled_at = now
+}
+
+fn Monitor.sort(mut m: Monitor) {
+    let order = m.order
+    m.processes.sort_by { a, b =>
+        let cmp = match order {
+            .Cpu => b.cpu.cmp(a.cpu),
+            .Memory => b.rss.cmp(a.rss),
+            .Pid => a.pid.cmp(b.pid),
+        }
+        if cmp is .Equal { a.pid.cmp(b.pid) } else { cmp }
+    }
+}
+
+fn Monitor.sample_processes(mut m: Monitor, now: u64) needs { std.sys.Fs, Terminal } {
+    let baseline = Map.new<u64, ProcessTime>()
+    for p in m.processes { baseline.insert(p.pid, p.time) }
+    let current = read_processes()
+    let updated = Vec.with_capacity<Process>(current.len())
+    let cpu = m.cpu
+    let previous = m.process_cpu
+    current.for_each { pid, p =>
+        let usage: f64 = 0.0
+        if cpu is .Some(t) && previous is .Some(before) && baseline.lookup(pid) is .Some(old) {
+            let elapsed = delta(t.total, before.total)
+            if old.start == p.time.start && elapsed > 0 {
+                usage = 100.0 * t.cores.to_f64() * fraction(delta(p.time.ticks, old.ticks), elapsed)
+            }
+        }
+        updated.push(Process { pid, name: p.name.clone(), time: p.time, rss: p.rss, cpu: usage })
+    }
+    m.processes = move updated
+    m.process_at = now
+    m.process_cpu = m.cpu
+    m.sort()
+}
+
+fn Monitor.handle(mut m: Monitor, key: i32) {
+    match key {
+        97 => { m.motion = !m.motion },
+        99 => { m.order = .Cpu; m.offset = 0; m.sort() },
+        109 => { m.order = .Memory; m.offset = 0; m.sort() },
+        112 => { m.order = .Pid; m.offset = 0; m.sort() },
+        106 => { m.offset += 1 },
+        107 => { m.offset = delta(m.offset, 1) },
+        _ => {},
+    }
+}
+
+fn run_monitor(motion: bool) -> u8 needs { Terminal, std.sys.Fs, std.sys.Stdio } {
+    if Terminal.open() != 0 {
+        std.sys.Stdio.eprintln("Pulse requires an interactive terminal.")
+        return 1
+    }
+    defer Terminal.close()
+    let m = Monitor { motion, net: Map.new(), processes: [], cpu_history: History.new() }
+    let next_sample: u64 = 0
+    let next_frame: u64 = 0
+    let last_frame = Terminal.now_ms()
+    let screen = Screen { size: 0, rows: [], output: std.bytes.Bytes.new() }
+    while true {
+        let now = Terminal.now_ms()
+        if now >= next_sample {
+            m.sample(now)
+            next_sample = now + SAMPLE_MS
+            if m.process_at == 0 || delta(now, m.process_at) >= PROCESS_MS {
+                m.sample_processes(now)
+            }
+        }
+        let size = Terminal.size()
+        if now >= next_frame || size != screen.size {
+            m.animate(delta(now, last_frame))
+            if !screen.paint(mut m, size, now) { return 1 }
+            last_frame = now
+            // Absolute deadlines keep render time from adding to each frame interval.
+            let interval: u64 = if m.motion { 16 } else { SAMPLE_MS }
+            next_frame += interval
+            if next_frame <= now { next_frame = now + interval }
+        }
+        let wait = std.num.min(next_frame, next_sample)
+        let key = Terminal.key(delta(wait, Terminal.now_ms()).to_i32())
+        if key < 0 || key == 113 || key == 81 { return 0 }
+        if key > 0 {
+            m.handle(key)
+            next_frame = 0
+        }
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    let motion = true
+    for arg in std.os.args() {
+        if arg == "--help" || arg == "-h" {
+            let _ = std.sys.Stdio.write_out("Pulse 0.1.0 — Linux system monitor\n\nUsage: pulse [--no-motion]\n\nq quit · a toggle motion · c CPU · m memory · p PID · j/k or ↑/↓ scroll\n") ?? ()
+            return 0
+        }
+        if arg == "--version" {
+            let _ = std.sys.Stdio.write_out("Pulse 0.1.0\n") ?? ()
+            return 0
+        }
+        if arg == "--no-motion" { motion = false }
+        else {
+            std.sys.Stdio.eprintln("Unknown argument: $arg (see pulse --help)")
+            return 2
+        }
+    }
+    provide { Terminal } { run_monitor(motion) }
+}

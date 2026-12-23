@@ -1,0 +1,31 @@
+# Pulse
+
+Pulse is an MIT-licensed Linux system monitor written in Blood. It shows live CPU history, RAM, swap, and network throughput alongside a sortable process list. GPU utilization appears on systems that expose it through the Linux DRM `gpu_busy_percent` counter.
+
+## Build and run
+
+From this directory, with Blood 0.0.19 and Clang available on your PATH:
+
+```sh
+blood build --release -o pulse
+./pulse
+```
+
+Pulse uses an interactive UTF-8 terminal. Give it at least 47 columns and 17 rows to see the full layout.
+
+| Key | Action |
+| --- | --- |
+| `c`, `m`, `p` | Sort processes by CPU, resident memory, or PID |
+| `↑` / `↓` or `k` / `j` | Scroll processes |
+| `a` | Toggle animation |
+| `q` or `Ctrl-C` | Quit |
+
+Use `./pulse --no-motion` to start with animations off. The process list is read-only.
+
+## Sampling and animation
+
+Pulse samples system metrics every 250 ms and the process list roughly once a second. An independent render loop runs about 60 times per second. It scrolls the CPU chart between samples and eases the meter bars at eighth-cell resolution. The printed readings show the latest samples. Pulse sends only changed rows and uses synchronized updates on terminals that support them.
+
+Run `blood check` and `blood test` from this directory. Blood handles sampling, calculations, and rendering. A small C file handles Linux terminal setup, input, and monotonic timing.
+
+See [LICENSE](LICENSE) for the MIT terms.

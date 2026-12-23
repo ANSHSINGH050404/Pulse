@@ -1,0 +1,9 @@
+Package {
+    name: "pulse"
+    version: "0.1.0"
+    entry: "pulse.main"
+    ffi: Ffi {
+        symbols: ["pulse_tty_*", "pulse_now_ms", "pulse_page_kib"]
+        linux: Link { c_sources: ["terminal.c"] }
+    }
+}
