@@ -2,6 +2,18 @@
 
 Pulse is an MIT-licensed Linux system monitor written in Blood. It shows live CPU history, RAM, swap, and network throughput alongside a sortable process list. GPU utilization appears on systems that expose it through the Linux DRM `gpu_busy_percent` counter.
 
+## Installation
+
+On Linux with Homebrew:
+
+```sh
+brew tap ANSHSINGH050404/pulse
+brew trust ANSHSINGH050404/pulse
+brew install pulse
+```
+
+Requires x86-64 Linux with glibc 2.34 or newer.
+
 ## Build and run
 
 From this directory, with Blood 0.0.19 and Clang available on your PATH:
