@@ -4,15 +4,23 @@ Pulse is an MIT-licensed Linux system monitor written in Blood. It shows live CP
 
 ## Installation
 
-On Linux with Homebrew:
+Requires x86-64 Linux with glibc 2.34 or newer.
+
+### Quick install
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ANSHSINGH050404/Pulse/main/install.sh | sh
+```
+
+Installs Pulse to `~/.local/bin/pulse` after verifying the release SHA-256. Set `PULSE_INSTALL_DIR` to install elsewhere.
+
+### Homebrew
 
 ```sh
 brew tap ANSHSINGH050404/pulse
 brew trust ANSHSINGH050404/pulse
 brew install pulse
 ```
-
-Requires x86-64 Linux with glibc 2.34 or newer.
 
 ## Build and run
 
