@@ -1,0 +1,65 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build and publish release
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Clang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang
+
+      - uses: ./.github/actions/setup-blood
+
+      - name: Validate tag against package version
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          pkg_version="$(sed -n 's/^[[:space:]]*version: "\([^"]*\)"/\1/p' package.blood | head -n1)"
+          if [ "$version" != "$pkg_version" ]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match package.blood version ${pkg_version}"
+            exit 1
+          fi
+          echo "PULSE_VERSION=${version}" >> "$GITHUB_ENV"
+
+      - name: Check and test
+        run: |
+          blood check
+          blood test
+
+      - name: Build release binary
+        run: blood build --release -o pulse
+
+      - name: Package release archive
+        run: |
+          chmod +x scripts/package-release.sh
+          scripts/package-release.sh "${PULSE_VERSION}" dist
+          cat dist/SHA256SUMS
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          version="${PULSE_VERSION}"
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" --verify-tag --title "Pulse ${tag}" \
+              --notes "Linux x86-64 system monitor. Requires glibc 2.34 or newer."
+          fi
+          gh release upload "$tag" \
+            "dist/pulse-v${version}-linux-x86_64.tar.gz" \
+            dist/SHA256SUMS \
+            install.sh \
+            --clobber

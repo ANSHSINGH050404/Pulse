@@ -1,0 +1,28 @@
+name: Setup Blood
+description: Install the pinned Blood compiler with SHA-256 verification
+
+runs:
+  using: composite
+  steps:
+    - name: Cache Blood toolchain
+      uses: actions/cache@v6
+      with:
+        path: ~/.local/blood
+        key: blood-0.0.19-linux-x86_64
+
+    - name: Install Blood
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [ ! -x "$HOME/.local/blood/blood" ]; then
+          archive="blood-0.0.19-linux-x86_64.tar.gz"
+          url="https://github.com/anomalyco/blood/releases/download/v0.0.19/$archive"
+          tmp="$(mktemp -d)"
+          curl -fsSL "$url" -o "$tmp/$archive"
+          echo "1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8  $tmp/$archive" | sha256sum -c -
+          mkdir -p "$HOME/.local/blood"
+          tar -xzf "$tmp/$archive" -C "$HOME/.local/blood"
+          rm -rf "$tmp"
+        fi
+        echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+        "$HOME/.local/blood/blood" --version
